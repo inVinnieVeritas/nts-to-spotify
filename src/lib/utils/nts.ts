@@ -1,8 +1,19 @@
+const POPSOIL_SAVED_ALIAS = 'lyra-pramuk';
+const POPSOIL_NTS_ALIAS = 'alif-hilal-presents-popsoil';
+
+// Keep the original key for saved progress when NTS renames the show.
+export const ntsCatalogueKey = (show: string) =>
+	show === POPSOIL_NTS_ALIAS ? POPSOIL_SAVED_ALIAS : show;
+
+export const ntsSourceShowAlias = (show: string) =>
+	show === POPSOIL_SAVED_ALIAS ? POPSOIL_NTS_ALIAS : show;
+
 export const routeParamsToNtsUrl = (show: string, episode: string) => {
-	return `https://nts.live/shows/${show}/episodes/${episode}`;
+	return `${showParamToNtsUrl(show)}/episodes/${episode}`;
 };
 
-export const showParamToNtsUrl = (show: string) => `https://nts.live/shows/${show}`;
+export const showParamToNtsUrl = (show: string) =>
+	`https://nts.live/shows/${ntsSourceShowAlias(show)}`;
 
 export const isValidNTSSlug = (value: string) => /^[a-z0-9-]+$/.test(value);
 
