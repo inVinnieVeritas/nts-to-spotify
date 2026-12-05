@@ -1,6 +1,7 @@
 import type { BasicTrack, NTSShowCatalog, NTSEpisodeSummary } from '$lib/types';
 import { fetchWithTimeout, type Fetcher } from './request';
 import { parseOfficialNTSArtworkUrl } from './artwork';
+import { ntsSourceShowAlias } from './nts';
 
 const NTS_TIMEOUT_MS = 20_000;
 
@@ -51,6 +52,21 @@ const getCover = (media?: NTSMedia) =>
 		.map(parseOfficialNTSArtworkUrl)
 		.find((cover): cover is string => Boolean(cover)) || '';
 
+// Artwork needs only show metadata, never episode pages or Spotify matching.
+export const getNTSShowArtwork = async (
+	showAlias: string,
+	request: Fetcher = fetch
+): Promise<string> => {
+	const show = await fetchWithTimeout(
+		request,
+		`${apiBase}/${ntsSourceShowAlias(showAlias)}`,
+		{},
+		NTS_TIMEOUT_MS,
+		consumeJson<ShowResponse>('Unable to load NTS show artwork')
+	);
+	return getCover(show.media);
+};
+
 const mapEpisode = (episode: NTSEpisode): NTSEpisodeSummary => ({
 	episodeAlias: episode.episode_alias,
 	name: episode.name,
@@ -64,10 +80,11 @@ export const getNTSShowCatalog = async (
 	request: Fetcher = fetch,
 	signal?: AbortSignal
 ): Promise<NTSShowCatalog> => {
+	const source = `${apiBase}/${ntsSourceShowAlias(showAlias)}`;
 	const [show, firstPage] = await Promise.all([
 		fetchWithTimeout(
 			request,
-			`${apiBase}/${showAlias}`,
+			source,
 			{},
 			NTS_TIMEOUT_MS,
 			consumeJson<ShowResponse>('Unable to load NTS show'),
@@ -75,7 +92,7 @@ export const getNTSShowCatalog = async (
 		),
 		fetchWithTimeout(
 			request,
-			`${apiBase}/${showAlias}/episodes?offset=0&limit=${PAGE_SIZE}`,
+			`${source}/episodes?offset=0&limit=${PAGE_SIZE}`,
 			{},
 			NTS_TIMEOUT_MS,
 			consumeJson<EpisodesResponse>('Unable to load NTS episodes'),
@@ -92,7 +109,7 @@ export const getNTSShowCatalog = async (
 		remainingOffsets.map(async (offset) =>
 			fetchWithTimeout(
 				request,
-				`${apiBase}/${showAlias}/episodes?offset=${offset}&limit=${PAGE_SIZE}`,
+				`${source}/episodes?offset=${offset}&limit=${PAGE_SIZE}`,
 				{},
 				NTS_TIMEOUT_MS,
 				consumeJson<EpisodesResponse>('Unable to load NTS episodes'),
@@ -123,7 +140,7 @@ export const getNTSEpisodeTracklist = async (
 ): Promise<BasicTrack[]> => {
 	const data = await fetchWithTimeout(
 		request,
-		`${apiBase}/${showAlias}/episodes/${episodeAlias}/tracklist`,
+		`${apiBase}/${ntsSourceShowAlias(showAlias)}/episodes/${episodeAlias}/tracklist`,
 		{},
 		NTS_TIMEOUT_MS,
 		consumeJson<TracklistResponse>('Unable to load NTS tracklist'),

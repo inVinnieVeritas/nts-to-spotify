@@ -69,7 +69,7 @@ const episode = (n: number, tracks: ReviewTrack[]): EpisodeState => ({
 	status: 'done',
 	tracks
 });
-async function fixture() {
+async function fixture(initialTracks = [1]) {
 	const fs = fakeFirestore();
 	let clock = Date.now();
 	const now = () => clock;
@@ -79,7 +79,12 @@ async function fixture() {
 		matcherVersion: 1,
 		showAlias: 'dimension-door',
 		updatedAt: clock,
-		episodes: { 'episode-1': episode(1, [track(1)]) },
+		episodes: {
+			'episode-1': episode(
+				1,
+				initialTracks.map((n) => track(n))
+			)
+		},
 		playlist: {
 			title: 'Fixture playlist',
 			description: 'Fixture',
@@ -88,7 +93,7 @@ async function fixture() {
 			linkedPlaylistId: playlistId
 		}
 	};
-	let items = [uri(1)];
+	let items = initialTracks.map(uri);
 	let snapshot = 'initial';
 	let sequence = 0;
 	let stale = 0;
@@ -151,6 +156,7 @@ async function fixture() {
 		auth,
 		service,
 		signal,
+		now,
 		get progress() {
 			return progress;
 		},
@@ -189,6 +195,163 @@ async function fixture() {
 afterEach(() => {
 	vi.restoreAllMocks();
 	vi.useRealTimers();
+});
+
+describe('add only missing Spotify tracks', () => {
+	const key = 'owned-' + createHash('sha256').update(playlistId).digest('hex');
+	const register = (f: Awaited<ReturnType<typeof fixture>>, uncertain = false) =>
+		f.store.putAutomation(key, { appCreated: true, manualUntil: 0, uncertain }, null);
+	const post = (f: Awaited<ReturnType<typeof fixture>>, body: unknown, request = f.request) =>
+		POST({
+			fetch: request,
+			request: new Request('https://nts2spotify.vincentvanderveken.com/api/spotify/playlist', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(body)
+			})
+		} as never);
+	const plan = async (f: Awaited<ReturnType<typeof fixture>>, tracks: string[]) => {
+		const target = {
+			name: 'Keep the Spotify title instead',
+			description: 'Do not write this description',
+			public: true,
+			tracks
+		};
+		const preview = await (await post(f, { operation: 'preview', playlistId, ...target })).json();
+		return {
+			operation: 'add-missing',
+			playlistId,
+			previewFingerprint: preview.previewFingerprint,
+			...target
+		};
+	};
+	it('recovers 2,845 tracks on the original playlist without replacing the 200 entries or writing metadata', async () => {
+		const existing = Array.from({ length: 200 }, (_, i) => 200 - i);
+		const f = await fixture(existing);
+		await register(f);
+		const selected = Array.from({ length: 2845 }, (_, i) => uri(i + 1));
+		const response = await post(f, await plan(f, selected));
+		expect(response.status).toBe(200);
+		expect(await response.json()).toEqual({
+			mode: 'missing-added',
+			playlistId,
+			added: 2645,
+			totalTrackCount: 2845
+		});
+		expect(f.writes()).toHaveLength(27);
+		expect(
+			f
+				.writes()
+				.every(({ method, url }) => method === 'POST' && url.endsWith(`/${playlistId}/items`))
+		).toBe(true);
+		expect(f.items).toEqual([...existing.map(uri), ...selected.slice(200)]);
+	});
+	it('finishes from 400 tracks when the acknowledged version differs from the stable read after every append', async () => {
+		const existing = Array.from({ length: 400 }, (_, i) => 400 - i);
+		const f = await fixture(existing);
+		await register(f);
+		const selected = Array.from({ length: 2845 }, (_, i) => uri(i + 1));
+		const body = await plan(f, selected);
+		const request: typeof fetch = async (input, init) => {
+			const response = await f.request(input, init);
+			if (!String(input).endsWith('/items') || init?.method !== 'POST') return response;
+			const acknowledged = await response.json();
+			return Response.json({ snapshot_id: `acknowledged-${acknowledged.snapshot_id}` });
+		};
+		const response = await post(f, body, request);
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({ added: 2445, totalTrackCount: 2845 });
+		expect(f.writes()).toHaveLength(25);
+		expect(f.items).toEqual([...existing.map(uri), ...selected.slice(400)]);
+	});
+	it('does not send the next batch until the acknowledged contents are visible', async () => {
+		const f = await fixture([1, 2]);
+		await register(f);
+		const selected = Array.from({ length: 123 }, (_, i) => uri(i + 1));
+		const body = await plan(f, selected);
+		let oldMetadataReads = 0;
+		let observedCurrentVersion = false;
+		const request: typeof fetch = async (input, init) => {
+			const url = String(input);
+			const firstBatchSent = f.writes().length === 1;
+			if (firstBatchSent && url.endsWith('/items') && init?.method === 'POST')
+				expect(observedCurrentVersion).toBe(true);
+			const response = await f.request(input, init);
+			if (firstBatchSent && url.includes('snapshot_id,name,description,public')) {
+				oldMetadataReads += 1;
+				if (oldMetadataReads <= 2)
+					return Response.json({ ...(await response.json()), snapshot_id: 'initial' });
+				observedCurrentVersion = true;
+			}
+			if (firstBatchSent && oldMetadataReads === 1 && url.includes('/items?'))
+				return Response.json({
+					total: 2,
+					items: [uri(1), uri(2)].map((uri) => ({ item: { type: 'track', uri } }))
+				});
+			return response;
+		};
+		const response = await post(f, body, request);
+		expect(response.status).toBe(200);
+		expect(oldMetadataReads).toBeGreaterThanOrEqual(3);
+		expect(f.items).toEqual(selected);
+	});
+	it('does not adopt a settled version with a different order even when the count matches', async () => {
+		const f = await fixture([1, 2]);
+		await register(f);
+		const selected = Array.from({ length: 240 }, (_, i) => uri(i + 1));
+		const body = await plan(f, selected);
+		const request: typeof fetch = async (input, init) => {
+			const response = await f.request(input, init);
+			if (!String(input).endsWith('/items') || init?.method !== 'POST') return response;
+			[f.items[0], f.items[1]] = [f.items[1], f.items[0]];
+			return Response.json({ snapshot_id: 'different-acknowledged-version' });
+		};
+		const response = await post(f, body, request);
+		expect(response.status).toBe(409);
+		expect(await response.json()).toEqual({ error: 'playlist_changed_since_sync' });
+		expect(f.writes()).toHaveLength(1);
+		expect(f.items).toEqual([uri(2), uri(1), ...selected.slice(2, 102)]);
+	});
+	it('blocks recovery before reaching Spotify when the server still has an uncertain write', async () => {
+		const f = await fixture();
+		await register(f, true);
+		const body = await plan(f, [uri(1), uri(2)]);
+		f.requests.length = 0;
+		const response = await post(f, body);
+		expect(await response.json()).toEqual({ error: 'playlist_recovery_blocked' });
+		expect(response.status).toBe(409);
+		expect(f.requests).toEqual([]);
+	});
+	it('rejects an edit after approval and also rejects a new preview with tracks outside the selection', async () => {
+		const f = await fixture();
+		await register(f);
+		const body = await plan(f, [uri(1), uri(2)]);
+		f.external();
+		const stale = await post(f, body);
+		expect(await stale.json()).toEqual({ error: 'playlist_changed_since_preview' });
+		const outside = await post(f, await plan(f, [uri(1), uri(2)]));
+		expect(await outside.json()).toEqual({ error: 'playlist_recovery_selection_mismatch' });
+		expect(f.writes()).toEqual([]);
+		expect(f.items).toEqual([uri(1), uri(99)]);
+	});
+	it('retains the original tracks and fences further attempts after an unacknowledged append', async () => {
+		const f = await fixture();
+		await register(f);
+		const selected = Array.from({ length: 258 }, (_, i) => uri(i + 1));
+		const body = await plan(f, selected);
+		let writes = 0;
+		f.setOverride((url, init) =>
+			url.endsWith('/items') && init?.method === 'POST' && ++writes === 2
+				? new Response(null, { status: 503 })
+				: undefined
+		);
+		const response = await post(f, body);
+		expect(response.status).toBe(503);
+		expect(f.items).toEqual(selected.slice(0, 101));
+		const retry = await post(f, await plan(f, selected));
+		expect(await retry.json()).toEqual({ error: 'playlist_recovery_blocked' });
+		expect(f.writes()).toHaveLength(2);
+	});
 });
 describe('opt-in automatic linked playlist updates', () => {
 	it('spans scheduled matching, real cloud persistence and the shared Spotify endpoint', async () => {
@@ -308,6 +471,88 @@ describe('opt-in automatic linked playlist updates', () => {
 		expect(f.writes()).toEqual([]);
 		delete f.progress.playlist.linkedPlaylistId;
 		await expect(f.service.configure('dimension-door', true, true, f.signal)).rejects.toThrow();
+	});
+	it('distinguishes active work from a durable Spotify cooldown before any Spotify reads', async () => {
+		const f = await fixture();
+		f.requests.length = 0;
+		const claim = await f.store.acquire('scheduled');
+		await expect(f.service.configure('dimension-door', true, true, f.signal)).rejects.toMatchObject(
+			{ code: 'playlist_busy', status: 409, retryUntil: 0 }
+		);
+		await f.store.release(claim.lease!.id);
+		await f.store.cooldown(60, 'rate-limited');
+		await expect(f.service.configure('dimension-door', true, true, f.signal)).rejects.toMatchObject(
+			{ code: 'spotify_rate_limited', status: 429, retryUntil: expect.any(Number) }
+		);
+		expect(f.requests).toEqual([]);
+		expect(await f.service.get('dimension-door')).toBeNull();
+	});
+	it('reports the manual-action hold and enables read-only after it expires', async () => {
+		const f = await fixture();
+		const retryUntil = f.now() + 5 * 60_000;
+		await f.store.putAutomation(
+			'owned-' + createHash('sha256').update(playlistId).digest('hex'),
+			{ appCreated: true, manualUntil: retryUntil, uncertain: false },
+			null
+		);
+		f.requests.length = 0;
+		await expect(f.service.configure('dimension-door', true, true, f.signal)).rejects.toMatchObject(
+			{ code: 'playlist_manual_wait', status: 409, retryUntil }
+		);
+		expect(f.requests).toEqual([]);
+		f.advance(5 * 60_000 + 1);
+		await f.service.configure('dimension-door', true, true, f.signal);
+		expect((await f.state()).enabled).toBe(true);
+		expect(f.writes()).toEqual([]);
+	});
+	it('distinguishes missing cloud progress, linkage and mismatched Spotify contents', async () => {
+		const f = await fixture();
+		vi.spyOn(f.service, 'load').mockResolvedValueOnce(null);
+		await expect(f.service.configure('dimension-door', true, true, f.signal)).rejects.toMatchObject(
+			{ code: 'save_cloud_progress_first' }
+		);
+		f.progress.playlist.creationPending = true;
+		await expect(f.service.configure('dimension-door', true, true, f.signal)).rejects.toMatchObject(
+			{ code: 'linked_playlist_required' }
+		);
+		delete f.progress.playlist.creationPending;
+		f.external();
+		await expect(f.service.configure('dimension-door', true, true, f.signal)).rejects.toMatchObject(
+			{ code: 'playlist_sync_required' }
+		);
+		expect(f.writes()).toEqual([]);
+		expect(await f.service.get('dimension-door')).toBeNull();
+	});
+	it.each([
+		[401, 'spotify_authentication'],
+		[403, 'playlist_inaccessible'],
+		[404, 'playlist_not_found'],
+		[503, 'spotify_unavailable']
+	])('preserves the reason for a read-only Spotify preview failure (%s)', async (status, code) => {
+		const f = await fixture();
+		f.setOverride((url) =>
+			url.includes('/playlists/') ? new Response(null, { status }) : undefined
+		);
+		await expect(f.service.configure('dimension-door', true, true, f.signal)).rejects.toMatchObject(
+			{ code, status }
+		);
+		expect(f.writes()).toEqual([]);
+		expect(await f.service.get('dimension-door')).toBeNull();
+	});
+	it('reports a preview 429 and preserves its shared retry deadline', async () => {
+		const f = await fixture();
+		f.setOverride((url) =>
+			url.includes('/playlists/')
+				? new Response(null, { status: 429, headers: { 'Retry-After': '60' } })
+				: undefined
+		);
+		await expect(f.service.configure('dimension-door', true, true, f.signal)).rejects.toMatchObject(
+			{ code: 'spotify_rate_limited', status: 429, retryUntil: expect.any(Number) }
+		);
+		const claim = await f.store.acquire('playlist');
+		expect(claim.lease).toBeUndefined();
+		expect(claim.cooldownUntil).toBeGreaterThan(Date.now());
+		expect(f.writes()).toEqual([]);
 	});
 	it('uses the same playlist, newest first, deduplication, and preserves uncertain/manual choices', async () => {
 		const f = await fixture();
@@ -490,7 +735,7 @@ describe('opt-in automatic linked playlist updates', () => {
 		expect((await f.state()).status).toBe('unchanged');
 	});
 	it.each([false, true])(
-		'handles a changed description for a hosted manual 257-track target without assuming encoding (escaped=%s)',
+		'completes a hosted manual 257-track target with plain or observed escaped descriptions (escaped=%s)',
 		async (escaped) => {
 			const f = await fixture();
 			await f.enable();
@@ -550,15 +795,6 @@ describe('opt-in automatic linked playlist updates', () => {
 				persist: async () => undefined,
 				delay: async () => undefined
 			});
-			if (escaped) {
-				expect(outcome.record.phase).toBe('settling');
-				expect(outcome.record.confirmedPosition).toBe(100);
-				expect(outcome.settlementDiagnostic).toContain('description');
-				expect(f.items).toEqual(target.tracks.slice(0, 100));
-				expect(f.writes().filter((r) => r.url.endsWith('/items'))).toHaveLength(1);
-				expect(f.progress).toEqual(reviewed);
-				return;
-			}
 			expect(outcome.type).toBe('completed');
 			expect(f.items).toEqual(target.tracks);
 			expect(f.progress).toEqual(reviewed);
@@ -695,62 +931,79 @@ describe('opt-in automatic linked playlist updates', () => {
 			).toBe(true);
 		}
 	);
-	it('verifies automatic updates against apostrophe-encoded reads using raw observed baselines', async () => {
-		const f = await fixture();
-		f.progress.playlist.description = "Jim O'Rourke archive";
-		f.setOverride((url) =>
-			url.includes('snapshot_id,name,description,public')
-				? Response.json({
-						id: playlistId,
-						owner: { id: 'owner' },
-						snapshot_id: 'initial',
-						name: f.progress.playlist.title,
-						description: 'Jim O&#x27;Rourke archive',
-						public: false
-					})
-				: undefined
-		);
-		await f.enable();
-		f.setOverride(undefined);
-		f.change();
-		// Preserve the fixture's real changing snapshot while encoding only description reads.
-		const upstream: typeof fetch = async (input, init) => {
-			const response = await f.request(input, init);
-			if (String(input).includes('snapshot_id,name,description,public')) {
-				const metadata = await response.json();
-				return Response.json({
-					...metadata,
-					description: metadata.description.replaceAll("'", '&#x27;')
-				});
-			}
-			return response;
-		};
-		const service = new AutomaticPlaylistService(
-			f.store,
-			upstream,
-			f.auth,
-			Date.now,
-			async () => ({ progress: structuredClone(f.progress), version: 'updated' }),
-			async () => {},
-			async () => 'updated'
-		);
-		const reviewed = structuredClone(f.progress);
-		await service.run('dimension-door', f.signal);
-		expect((await f.state()).status).toBe('updated');
-		expect(f.items).toEqual(automaticPlaylistTarget(f.progress).tracks);
-		expect(f.progress).toEqual(reviewed);
-		expect(f.requests.some((r) => r.url.endsWith('/me/playlists'))).toBe(false);
-		expect(f.writes().find((r) => r.url.endsWith('/' + playlistId))?.body).toMatchObject({
-			description: "Jim O'Rourke archive"
-		});
-		const exact = await service.execute(
-			{ operation: 'preview', playlistId, ...automaticPlaylistTarget(f.progress) },
-			'dummy-access',
-			f.signal
-		);
-		expect(exact.body.synchronized).toBe(true);
-		expect((await f.state()).baseline).toBe(exact.body.stateFingerprint);
-	});
+	it.each([
+		{ description: "Jim O'Rourke archive", encoded: 'Jim O&#x27;Rourke archive' },
+		{
+			description: 'Crossed Wires w/ Amanda Siegel',
+			encoded: 'Crossed Wires w&#x2F; Amanda Siegel'
+		},
+		{ description: "Show w/ Jim O'Rourke", encoded: 'Show w&#x2F; Jim O&#x27;Rourke' },
+		{
+			description: 'Channeling w/ Ivan Smagghe & Nathan Gregory Wilkins',
+			encoded: 'Channeling w&#x2F; Ivan Smagghe &amp; Nathan Gregory Wilkins'
+		}
+	])(
+		'verifies automatic updates against observed encoded reads using raw baselines ($description)',
+		async ({ description, encoded }) => {
+			const f = await fixture();
+			f.progress.playlist.description = description;
+			f.setOverride((url) =>
+				url.includes('snapshot_id,name,description,public')
+					? Response.json({
+							id: playlistId,
+							owner: { id: 'owner' },
+							snapshot_id: 'initial',
+							name: f.progress.playlist.title,
+							description: encoded,
+							public: false
+						})
+					: undefined
+			);
+			await f.enable();
+			f.setOverride(undefined);
+			f.change();
+			// Preserve the real changing snapshot while encoding only description reads.
+			const upstream: typeof fetch = async (input, init) => {
+				const response = await f.request(input, init);
+				if (String(input).includes('snapshot_id,name,description,public')) {
+					const metadata = await response.json();
+					return Response.json({
+						...metadata,
+						description: metadata.description
+							.replaceAll('&', '&amp;')
+							.replaceAll("'", '&#x27;')
+							.replaceAll('/', '&#x2F;')
+					});
+				}
+				return response;
+			};
+			const service = new AutomaticPlaylistService(
+				f.store,
+				upstream,
+				f.auth,
+				Date.now,
+				async () => ({ progress: structuredClone(f.progress), version: 'updated' }),
+				async () => {},
+				async () => 'updated'
+			);
+			const reviewed = structuredClone(f.progress);
+			await service.run('dimension-door', f.signal);
+			expect((await f.state()).status).toBe('updated');
+			expect(f.items).toEqual(automaticPlaylistTarget(f.progress).tracks);
+			expect(f.progress).toEqual(reviewed);
+			expect(f.requests.some((r) => r.url.endsWith('/me/playlists'))).toBe(false);
+			expect(f.writes().find((r) => r.url.endsWith('/' + playlistId))?.body).toMatchObject({
+				description
+			});
+			const exact = await service.execute(
+				{ operation: 'preview', playlistId, ...automaticPlaylistTarget(f.progress) },
+				'dummy-access',
+				f.signal
+			);
+			expect(exact.body.synchronized).toBe(true);
+			expect((await f.state()).baseline).toBe(exact.body.stateFingerprint);
+		}
+	);
 	it('public status omits tokens, targets, lease data and recovery diagnostics', async () => {
 		const f = await fixture();
 		await f.enable();
@@ -874,7 +1127,11 @@ describe('opt-in automatic linked playlist updates', () => {
 		expect((await f.state()).sync?.phase).toBe('uncertain');
 		f.setOverride(undefined);
 		f.requests.length = 0;
-		await expect(f.service.configure('dimension-door', true, true, f.signal)).rejects.toThrow();
+		await expect(f.service.configure('dimension-door', true, true, f.signal)).rejects.toMatchObject(
+			{
+				code: 'playlist_sync_uncertain'
+			}
+		);
 		expect(f.writes()).toEqual([]);
 	});
 });

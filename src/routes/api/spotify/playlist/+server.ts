@@ -8,6 +8,7 @@ import {
 	uniqueSpotifyUris
 } from '$lib/utils/catalog-scan';
 import {
+	abortableDelay,
 	createAbortError,
 	createAbortScope,
 	isAbortError,
@@ -45,7 +46,7 @@ type PlaylistPreviewRequest = PlaylistTargetRequest & {
 };
 
 type PlaylistApplyBatchRequest = PlaylistTargetRequest & {
-	operation: 'apply-batch';
+	operation: 'apply-batch' | 'add-missing';
 	playlistId: string;
 	previewFingerprint: string;
 };
@@ -68,7 +69,7 @@ type PlaylistVerifyRequest = { operation: 'verify'; playlistId: string };
 type PlaylistSettleRequest = Omit<
 	PlaylistAppendRequest,
 	'operation' | 'operationId' | 'targetFingerprint' | 'position' | 'totalTrackCount' | 'tracks'
-> & { operation: 'settle'; expectedTracks?: string[] };
+> & { operation: 'settle'; expectedTracks?: string[]; recoverSnapshot?: boolean };
 type PlaylistRequest =
 	| PlaylistCreateRequest
 	| PlaylistPreviewRequest
@@ -208,6 +209,9 @@ export const _parseRequest = async (
 			typeof value.description !== 'string' ||
 			value.description.length > 300 ||
 			typeof value.public !== 'boolean' ||
+			(value.recoverSnapshot !== undefined && typeof value.recoverSnapshot !== 'boolean') ||
+			(value.recoverSnapshot === true &&
+				(!Array.isArray(value.expectedTracks) || value.expectedTracks.length === 0)) ||
 			(value.expectedTracks !== undefined &&
 				(!Array.isArray(value.expectedTracks) ||
 					value.expectedTracks.length > SPOTIFY_PLAYLIST_MAX_TRACKS ||
@@ -221,6 +225,7 @@ export const _parseRequest = async (
 			name: value.name.trim(),
 			description: value.description,
 			public: value.public,
+			...(value.recoverSnapshot === true ? { recoverSnapshot: true } : {}),
 			...(value.expectedTracks === undefined
 				? {}
 				: { expectedTracks: value.expectedTracks as string[] })
@@ -270,7 +275,8 @@ export const _parseRequest = async (
 	if (
 		value.operation !== 'create' &&
 		value.operation !== 'preview' &&
-		value.operation !== 'apply-batch'
+		value.operation !== 'apply-batch' &&
+		value.operation !== 'add-missing'
 	) {
 		throw new SpotifyPlaylistFailure('request-rejected');
 	}
@@ -299,8 +305,7 @@ export const _parseRequest = async (
 		!Array.isArray(tracks) ||
 		tracks.length > SPOTIFY_PLAYLIST_MAX_TRACKS ||
 		!tracks.every((track) => canonicalSpotifyTrackUri(track) !== null) ||
-		((value.operation === 'preview' || value.operation === 'apply-batch') &&
-			!isSpotifyPlaylistId(playlistId))
+		!isSpotifyPlaylistId(playlistId)
 	) {
 		throw new SpotifyPlaylistFailure('request-rejected');
 	}
@@ -674,10 +679,17 @@ export const _handlePlaylistRequest = async (
 		if (background && userId !== background.owner) throw new SpotifyPlaylistFailure('ownership');
 
 		if (payload.operation === 'verify') {
-			await verifyOwnership(event, headers, userId, payload.playlistId, signal);
+			const current = await readPlaylistMetadata(
+				event,
+				headers,
+				userId,
+				payload.playlistId,
+				signal
+			);
 			return json({
 				playlistId: payload.playlistId,
 				url: spotifyPlaylistUrl(payload.playlistId),
+				public: current.public,
 				mode: 'verified'
 			});
 		}
@@ -697,6 +709,97 @@ export const _handlePlaylistRequest = async (
 				stateFingerprint: fingerprintSpotifyPlaylist(current),
 				snapshotId: current.snapshotId,
 				...preview
+			});
+		}
+		if (payload.operation === 'add-missing') {
+			// Recovery must pass the hosted coordinator, including its durable write fence.
+			if (background || !beforeMutation)
+				return json({ error: 'playlist_recovery_unavailable' }, { status: 409 });
+			const playlistId = payload.playlistId;
+			const current = await readOwnedPlaylistState(event, headers, userId, playlistId, signal);
+			if (fingerprintSpotifyPlaylistPreview(current, payload) !== payload.previewFingerprint)
+				throw new SpotifyPlaylistFailure('stale-preview');
+			const observed = new Set(current.items);
+			const wanted = new Set(payload.tracks);
+			if (
+				!current.items.length ||
+				observed.size !== current.items.length ||
+				current.items.some((uri) => uri === null || !wanted.has(uri))
+			)
+				return json({ error: 'playlist_recovery_selection_mismatch' }, { status: 409 });
+			const missing = payload.tracks.filter((uri) => !observed.has(uri));
+			const unchangedMetadata = (state: Pick<typeof current, 'name' | 'description' | 'public'>) =>
+				state.name === current.name &&
+				state.description === current.description &&
+				state.public === current.public;
+			const expected = [...current.items];
+			const isExpectedPrefix = (items: (string | null)[]) =>
+				items.length <= expected.length && items.every((uri, index) => uri === expected[index]);
+			let expectedSnapshotId = current.snapshotId;
+			let previousSnapshotId: string | undefined;
+			const verifySnapshot = async (verifyContents = false) => {
+				for (let attempt = 0; attempt < 3; attempt += 1) {
+					const before = await readOwnedPlaylistSnapshot(
+						event,
+						headers,
+						userId,
+						playlistId,
+						signal
+					);
+					if (!unchangedMetadata(before)) break;
+					// Before the first write, the user-approved preview must still match.
+					if (previousSnapshotId === undefined && before.snapshotId !== expectedSnapshotId) break;
+					if (
+						!verifyContents &&
+						before.snapshotId === expectedSnapshotId &&
+						before.snapshotId !== previousSnapshotId
+					)
+						return;
+
+					// Every append so far was acknowledged. A different version can be
+					// used only when stable reads bracket the complete expected sequence.
+					const items = await readPlaylistItems(event, headers, playlistId, signal);
+					const after = await readOwnedPlaylistSnapshot(event, headers, userId, playlistId, signal);
+					if (!unchangedMetadata(after)) break;
+					if (before.snapshotId === after.snapshotId) {
+						if (!isExpectedPrefix(items)) break;
+						if (items.length === expected.length) {
+							expectedSnapshotId = after.snapshotId;
+							return;
+						}
+					}
+					if (attempt === 2) break;
+					await abortableDelay(1500, signal);
+				}
+				throw new SpotifyPlaylistFailure('stale-sync');
+			};
+			for (let index = 0; index < missing.length; index += 100) {
+				await verifySnapshot();
+				await beforeMutation();
+				const batch = missing.slice(index, index + 100);
+				mutationStarted = true;
+				previousSnapshotId = expectedSnapshotId;
+				expectedSnapshotId = validatedMutationSnapshot(
+					await requestSpotify(
+						event.fetch,
+						`https://api.spotify.com/v1/playlists/${playlistId}/items`,
+						{
+							method: 'POST',
+							headers,
+							body: JSON.stringify({ uris: batch })
+						},
+						signal,
+						{ json: true, notFound: true }
+					)
+				);
+				expected.push(...batch);
+			}
+			await verifySnapshot(true);
+			return json({
+				mode: 'missing-added',
+				playlistId,
+				added: missing.length,
+				totalTrackCount: expected.length
 			});
 		}
 		if (payload.operation === 'create') {
@@ -729,6 +832,9 @@ export const _handlePlaylistRequest = async (
 			});
 		}
 		if (payload.operation === 'settle') {
+			// Snapshot adoption is an explicit manual recovery, never a worker retry.
+			if (background && payload.recoverSnapshot)
+				throw new SpotifyPlaylistFailure('request-rejected');
 			const current = await readOwnedPlaylistSnapshot(
 				event,
 				headers,
@@ -737,14 +843,16 @@ export const _handlePlaylistRequest = async (
 				signal
 			);
 			const mismatches: string[] = [];
-			if (current.snapshotId !== payload.expectedSnapshotId) mismatches.push('snapshot');
+			let observedDescription = current.description;
+			if (current.snapshotId !== payload.expectedSnapshotId && !payload.recoverSnapshot)
+				mismatches.push('snapshot');
 			if (current.name !== payload.name) mismatches.push('title');
 			if (!spotifyPlaylistDescriptionMatches(current.description, payload.description))
 				mismatches.push('description');
 			if (current.public !== payload.public) mismatches.push('visibility');
 			if (payload.expectedTracks && mismatches.length === 0) {
-				// Explicit recovery verifies the complete acknowledged prefix, not just
-				// membership/counts. Re-read metadata after pagination to fence changes.
+				// A different version may be adopted only by explicit manual recovery
+				// with the complete exact ordered prefix and a stable metadata fence.
 				const items = await readPlaylistItems(event, headers, payload.playlistId, signal);
 				if (
 					items.length !== payload.expectedTracks.length ||
@@ -760,7 +868,10 @@ export const _handlePlaylistRequest = async (
 				);
 				if (after.snapshotId !== current.snapshotId) mismatches.push('snapshot');
 				if (after.name !== current.name) mismatches.push('title');
-				if (after.description !== current.description) mismatches.push('description');
+				if (after.description !== current.description) {
+					mismatches.push('description');
+					observedDescription = after.description;
+				}
 				if (after.public !== current.public) mismatches.push('visibility');
 			}
 			if (mismatches.length > 0) {
@@ -769,7 +880,15 @@ export const _handlePlaylistRequest = async (
 					{
 						error: 'playlist_settling',
 						retryAfterSeconds: 5,
-						mismatches: [...new Set(mismatches)]
+						mismatches: [...new Set(mismatches)],
+						...(mismatches.includes('description')
+							? {
+									descriptionDiagnostic: {
+										requested: payload.description,
+										observed: observedDescription
+									}
+								}
+							: {})
 					},
 					{ status: 409, headers: { 'Retry-After': '5' } }
 				);
@@ -777,7 +896,8 @@ export const _handlePlaylistRequest = async (
 			return json({
 				mode: 'settled',
 				playlistId: payload.playlistId,
-				snapshotId: current.snapshotId
+				snapshotId: current.snapshotId,
+				...(payload.recoverSnapshot ? { acknowledgedPrefixVerified: true } : {})
 			});
 		}
 		if (payload.operation === 'append') {
