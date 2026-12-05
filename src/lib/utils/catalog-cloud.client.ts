@@ -42,9 +42,13 @@ async function cloudRequest(method: 'GET' | 'PUT', path: string, body?: unknown)
 	return { status: response.status, body: await response.json() };
 }
 
+export const portableProgressContent = (progress: CatalogProgress) => ({
+	...createCatalogBackup(progress).progress,
+	updatedAt: 0
+});
+
 export async function progressSignature(progress: CatalogProgress) {
-	const portable = createCatalogBackup(progress).progress;
-	const source = JSON.stringify({ ...portable, updatedAt: 0 });
+	const source = JSON.stringify(portableProgressContent(progress));
 	const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(source));
 	return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }

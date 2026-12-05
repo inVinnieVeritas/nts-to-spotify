@@ -2,6 +2,13 @@
 	import { onDestroy, onMount } from 'svelte';
 	import CatalogSchedule from '../../../components/catalog-schedule.svelte';
 	import CatalogPlaylistAutomation from '../../../components/catalog-playlist-automation.svelte';
+	import CatalogCopyComparison from '../../../components/catalog-copy-comparison.svelte';
+	import {
+		copyComparisonIsCurrent,
+		readCopyComparison,
+		type CopyComparisonResult,
+		type CopyComparisonStamp
+	} from '$lib/utils/catalog-copy-comparison';
 	import {
 		Badge,
 		Button,
@@ -202,6 +209,21 @@
 	let cloudRefreshTimer: ReturnType<typeof setInterval> | undefined;
 	let lastCloudCheckAt = 0;
 	let localProgressRevision = 0;
+	let comparisonOpen = false;
+	let comparisonRequest = 0;
+	let comparisonBusy = false;
+	let comparisonResult: CopyComparisonResult | undefined;
+	let comparisonRevision = 0;
+	let comparisonStale = false;
+	$: if (
+		comparisonOpen &&
+		comparisonResult?.status === 'ready' &&
+		comparisonRevision !== localProgressRevision
+	)
+		comparisonStale = true;
+	$: comparisonBlocked =
+		comparisonOpen && (comparisonBusy || comparisonStale || comparisonResult?.status !== 'ready');
+
 	let bridgeConnected = false;
 	let activeShowAlias = data.showAlias;
 	let activeShowName = data.name;
@@ -341,6 +363,91 @@
 			scanTimingCheckpoint()
 		);
 
+	const closeCopyComparison = () => {
+		comparisonRequest += 1;
+		comparisonOpen = false;
+		comparisonBusy = false;
+		comparisonResult = undefined;
+		comparisonStale = false;
+	};
+
+	const toggleCopyComparison = () =>
+		comparisonOpen ? closeCopyComparison() : refreshCopyComparison();
+
+	const readComparisonBrowser = (alias: string) =>
+		loadCatalogProgress(alias, { existingOnly: true });
+
+	const refreshCopyComparison = async () => {
+		if (
+			cloudState !== 'conflict' ||
+			comparisonBusy ||
+			cloudBusy ||
+			scanning ||
+			progressTransferBusy
+		)
+			return;
+		const alias = activeShowAlias;
+		const revision = localProgressRevision;
+		const request = ++comparisonRequest;
+		comparisonOpen = true;
+		comparisonBusy = true;
+		comparisonStale = false;
+		comparisonResult = undefined;
+		try {
+			const result = await readCopyComparison(
+				currentProgressSnapshot(),
+				() => loadCloudCopy(alias),
+				() => readComparisonBrowser(alias)
+			);
+			if (destroyed || request !== comparisonRequest) return;
+			comparisonRevision = revision;
+			comparisonResult = result;
+			comparisonStale = revision !== localProgressRevision;
+		} catch {
+			if (!destroyed && request === comparisonRequest)
+				comparisonResult = { status: 'error', message: 'The browser copy could not be read.' };
+		} finally {
+			if (request === comparisonRequest) comparisonBusy = false;
+		}
+	};
+
+	const matchesComparison = async (
+		stamp: CopyComparisonStamp,
+		remote: CloudCopy | null,
+		alias: string
+	) => {
+		try {
+			const saved = await readComparisonBrowser(alias);
+			return (
+				!destroyed &&
+				alias === activeShowAlias &&
+				!comparisonStale &&
+				comparisonRevision === localProgressRevision &&
+				copyComparisonIsCurrent(stamp, currentProgressSnapshot(), saved, remote)
+			);
+		} catch {
+			return false;
+		}
+	};
+
+	const checkCopyComparison = async () => {
+		if (comparisonBusy || comparisonStale || comparisonResult?.status !== 'ready' || cloudBusy)
+			return;
+		const request = comparisonRequest;
+		const alias = activeShowAlias;
+		const stamp = comparisonResult.stamp;
+		comparisonBusy = true;
+		try {
+			const remote = await loadCloudCopy(alias);
+			const current = await matchesComparison(stamp, remote, alias);
+			if (!destroyed && request === comparisonRequest && !current) comparisonStale = true;
+		} catch {
+			if (!destroyed && request === comparisonRequest) comparisonStale = true;
+		} finally {
+			if (request === comparisonRequest) comparisonBusy = false;
+		}
+	};
+
 	const persistProgress = (waitForSave = false) => {
 		localProgressRevision += 1;
 		if (!restored || !persistenceAvailable || progressReplacementAlias === activeShowAlias) {
@@ -358,7 +465,13 @@
 		showAlias: string,
 		generation: number
 	) => {
-		if (!data.user || !cloudSyncAvailable(data.user.id) || cloudBusy || cloudState === 'checking')
+		if (
+			!data.user ||
+			!cloudSyncAvailable(data.user.id) ||
+			comparisonOpen ||
+			cloudBusy ||
+			cloudState === 'checking'
+		)
 			return;
 		const revision = localProgressRevision;
 		const previousState = cloudState;
@@ -430,7 +543,12 @@
 		verifiedCopy?: CloudCopy,
 		current: () => boolean = () => true
 	) => {
-		if (cloudBusy || !cloudCopy || scanning) return;
+		if (cloudBusy || scanning || (confirmReplacement && comparisonBlocked)) return;
+		const stamp =
+			confirmReplacement && comparisonOpen && comparisonResult?.status === 'ready'
+				? comparisonResult.stamp
+				: undefined;
+		if (!cloudCopy && !stamp) return;
 		if (
 			confirmReplacement &&
 			!window.confirm(
@@ -449,6 +567,10 @@
 			await cloudWriter.flush();
 			await snapshotWriter.flush();
 			const latest = verifiedCopy ?? (await loadCloudCopy(alias));
+			if (stamp && !(await matchesComparison(stamp, latest, alias))) {
+				comparisonStale = true;
+				return;
+			}
 			if (!canApply() || !latest) return;
 			await saveCatalogProgress(latest.progress);
 			if (!canApply()) return;
@@ -466,13 +588,18 @@
 			)
 				queueCloudSave();
 		} catch {
-			cloudState = 'unavailable';
+			if (stamp && comparisonOpen) comparisonStale = true;
+			else cloudState = 'unavailable';
 		} finally {
 			cloudBusy = false;
 		}
 	};
 
 	const refreshCloudProgress = async () => {
+		if (comparisonOpen) {
+			if (document.visibilityState !== 'hidden') await checkCopyComparison();
+			return;
+		}
 		if (
 			!data.user ||
 			!cloudSyncAvailable(data.user.id) ||
@@ -502,9 +629,11 @@
 	};
 
 	const uploadBrowserCopy = async () => {
-		if (cloudBusy || scanning || !restored || !persistenceAvailable) return;
+		if (cloudBusy || scanning || !restored || !persistenceAvailable || comparisonBlocked) return;
+		const stamp =
+			comparisonOpen && comparisonResult?.status === 'ready' ? comparisonResult.stamp : undefined;
 		if (
-			cloudCopy &&
+			(cloudCopy || stamp) &&
 			!window.confirm(
 				'Replace the cloud copy with this browser’s progress? Download a backup of the cloud copy first if you need it.'
 			)
@@ -515,7 +644,11 @@
 			await snapshotWriter.flush();
 			const snapshot = currentProgressSnapshot();
 			const remote = await loadCloudCopy(snapshot.showAlias);
-			if ((remote?.version ?? null) !== cloudVersion) {
+			if (stamp && !(await matchesComparison(stamp, remote, snapshot.showAlias))) {
+				comparisonStale = true;
+				return;
+			}
+			if ((remote?.version ?? null) !== (stamp?.cloudVersion ?? cloudVersion)) {
 				cloudCopy = remote;
 				cloudVersion = remote?.version ?? null;
 				throw new CloudSyncError('conflict');
@@ -524,10 +657,15 @@
 			cloudVersion = version;
 			cloudCopy = { version, progress: snapshot };
 			await rememberCloudCopy(snapshot, version);
+			closeCopyComparison();
 			cloudState = 'active';
 		} catch (cause) {
-			cloudState =
-				cause instanceof CloudSyncError && cause.reason === 'conflict' ? 'conflict' : 'unavailable';
+			if (stamp && comparisonOpen) comparisonStale = true;
+			else
+				cloudState =
+					cause instanceof CloudSyncError && cause.reason === 'conflict'
+						? 'conflict'
+						: 'unavailable';
 		} finally {
 			cloudBusy = false;
 		}
@@ -1280,6 +1418,7 @@
 		downloadCatalogReviewCsv(activeShowName, activeShowAlias, episodes);
 
 	const initializeShow = async (pageData: PageData) => {
+		closeCopyComparison();
 		if (cloudTimer) clearTimeout(cloudTimer);
 		cloudTimer = undefined;
 		await cloudWriter.flush();
@@ -1830,15 +1969,32 @@
 									<Button
 										size="sm"
 										variant="outline"
-										disabled={cloudBusy || scanning}
+										aria-expanded={comparisonOpen}
+										disabled={cloudBusy || scanning || progressTransferBusy}
+										on:click={toggleCopyComparison}
+										>{comparisonOpen ? 'Close comparison' : 'Compare copies'}</Button
+									>
+									<Button
+										size="sm"
+										variant="outline"
+										disabled={cloudBusy || scanning || comparisonBlocked}
 										on:click={() => useCloudCopy()}>Use cloud copy here</Button
 									>
 									<Button
 										size="sm"
 										variant="outline"
-										disabled={cloudBusy || scanning}
+										disabled={cloudBusy || scanning || comparisonBlocked}
 										on:click={uploadBrowserCopy}>Replace cloud with this browser</Button
 									>
+									{#if comparisonOpen}
+										<CatalogCopyComparison
+											result={comparisonResult}
+											stale={comparisonStale}
+											busy={comparisonBusy}
+											refreshDisabled={cloudBusy || scanning || progressTransferBusy}
+											onRefresh={refreshCopyComparison}
+										/>
+									{/if}
 								{:else}
 									<p role="alert">
 										Cloud progress is unavailable. This browser still saves progress locally.

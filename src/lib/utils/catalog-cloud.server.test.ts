@@ -110,6 +110,7 @@ describe('cloud progress', () => {
 		expect((await loadCloudProgress('channeling', request))?.progress.episodes).toEqual(
 			original.episodes
 		);
+		expect(commits).toHaveLength(1);
 		expect(await listCloudCatalogues(request)).toMatchObject([
 			{ showAlias: 'channeling', scanned: 1, pending: 1, failed: 0 }
 		]);

@@ -22,6 +22,8 @@ export const INDEXED_DB_TIMEOUT_MS = 5_000;
 type DatabaseOptions = {
 	factory?: IDBFactory;
 	timeoutMs?: number;
+	// A preview must not initialize IndexedDB if it has been deleted.
+	existingOnly?: boolean;
 };
 
 export type CatalogProgressListResult = {
@@ -76,7 +78,8 @@ export class CatalogPersistenceTimeoutError extends Error {
 
 const openDatabase = ({
 	factory = indexedDB,
-	timeoutMs = INDEXED_DB_TIMEOUT_MS
+	timeoutMs = INDEXED_DB_TIMEOUT_MS,
+	existingOnly = false
 }: DatabaseOptions) =>
 	new Promise<IDBDatabase>((resolve, reject) => {
 		const request = factory.open(DATABASE_NAME, DATABASE_VERSION);
@@ -102,6 +105,10 @@ const openDatabase = ({
 			resolve(request.result);
 		};
 		request.onupgradeneeded = () => {
+			if (existingOnly) {
+				request.transaction!.abort();
+				return;
+			}
 			if (!request.result.objectStoreNames.contains(STORE_NAME)) {
 				request.result.createObjectStore(STORE_NAME, { keyPath: 'showAlias' });
 			}

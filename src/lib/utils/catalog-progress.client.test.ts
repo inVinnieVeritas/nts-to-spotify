@@ -23,6 +23,31 @@ const progress: CatalogProgress = {
 };
 
 describe('catalogue IndexedDB deadlines', () => {
+	it('aborts database creation on an existing-only read', async () => {
+		const createObjectStore = vi.fn();
+		const abort = vi.fn(() => request.onerror?.(new Event('error')));
+		const request = {
+			result: { createObjectStore },
+			transaction: { abort },
+			error: new DOMException('Aborted', 'AbortError')
+		} as unknown as IDBOpenDBRequest;
+		const factory = {
+			open: () => {
+				queueMicrotask(() =>
+					request.onupgradeneeded?.(new Event('upgradeneeded') as IDBVersionChangeEvent)
+				);
+				return request;
+			}
+		} as unknown as IDBFactory;
+		await expect(
+			loadCatalogProgress('show', { factory, existingOnly: true })
+		).rejects.toMatchObject({
+			name: 'AbortError'
+		});
+		expect(abort).toHaveBeenCalledOnce();
+		expect(createObjectStore).not.toHaveBeenCalled();
+	});
+
 	it('persists a snapshot containing an upstream-omitted saved boundary episode', async () => {
 		const omitted = {
 			episodeAlias: 'omitted-oldest',
