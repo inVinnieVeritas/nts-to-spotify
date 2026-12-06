@@ -82,6 +82,7 @@
 	let working = false;
 	let message = '';
 	let failure = '';
+	let legacyRecoveryOffered = false;
 	let settlementDiagnostic = '';
 	let responsePlaylistId: string | undefined;
 	let recoveryValue = '';
@@ -348,6 +349,7 @@
 	};
 
 	const previewPlaylist = async () => {
+		legacyRecoveryOffered = false;
 		if (!me || working || comparisonDisabled || !linkedPlaylistId) return;
 		const requestedSignature = inputSignature;
 		const ticket = previewGuard.begin(requestedSignature, localSyncRecord);
@@ -400,27 +402,34 @@
 		}
 	};
 
-	const addMissingTracks = async () => {
+	const addMissingTracks = async (confirmLegacyRecovery = false) => {
 		const compared = preview;
 		const playlistId = linkedPlaylistId;
 		if (
 			!me ||
 			!playlistId ||
 			!missingTrackRecovery ||
+			(confirmLegacyRecovery && !legacyRecoveryOffered) ||
 			disabled ||
 			comparisonDisabled ||
 			working ||
 			!compared ||
-			!compared.addedCount ||
 			!compared.retainedCount ||
 			compared.removedCount !== 0 ||
 			compared.inputSignature !== inputSignature ||
 			previewSyncStamp !== playlistSyncRecordStamp(localSyncRecord)
 		)
 			return;
+		const count = (value: number) => value.toLocaleString('en-US');
+		const stamp = previewSyncStamp;
 		if (
 			!window.confirm(
-				`Add ${compared.addedCount.toLocaleString('en-US')} missing tracks to the end of this Spotify playlist? The ${compared.retainedCount.toLocaleString('en-US')} existing tracks, their order, and the playlist details will stay in place.`
+				(confirmLegacyRecovery
+					? 'I checked the linked playlist and stopped other updates. The previous app version cannot confirm which request ended early. Use the current Spotify playlist as the starting point? '
+					: '') +
+					(compared.addedCount
+						? `Add ${count(compared.addedCount)} missing tracks to the end of this Spotify playlist? The ${count(compared.retainedCount)} existing tracks, their order, and the playlist details will stay in place.`
+						: 'Verify the current Spotify playlist to resolve the saved recovery status? No tracks will be added.')
 			)
 		)
 			return;
@@ -429,41 +438,83 @@
 		playlistController = controller;
 		working = true;
 		failure = '';
+		legacyRecoveryOffered = false;
 		preview = undefined;
 		previewSyncStamp = undefined;
 		message = 'Adding and verifying missing Spotify tracks…';
 		const current = () => !disposed && playlistController === controller;
+		let verifiedCount = compared.retainedCount;
+		let fingerprint = compared.previewFingerprint;
 		try {
-			const { response, body } = await requestApi(
-				{
-					operation: 'add-missing',
-					playlistId,
-					previewFingerprint: compared.previewFingerprint,
-					...target
-				},
-				controller.signal
-			);
-			if (!current()) return;
-			if (
-				response.ok &&
-				body?.mode === 'missing-added' &&
-				body.playlistId === playlistId &&
-				body.added === compared.addedCount &&
-				body.totalTrackCount === target.tracks.length
-			) {
-				message = `Verified ${target.tracks.length.toLocaleString('en-US')} tracks on Spotify. The original tracks and playlist details were preserved.`;
-			} else {
-				message = '';
-				failure =
-					response.status >= 500 || response.ok
-						? 'Spotify did not confirm the recovery. Check the playlist before sending any further updates.'
-						: failureMessage(body);
-			}
+			do {
+				if (
+					inputSignature !== compared.inputSignature ||
+					stamp !== playlistSyncRecordStamp(localSyncRecord)
+				) {
+					message = '';
+					failure =
+						'Your selection or settings changed. Compare with Spotify again before continuing.';
+					return;
+				}
+				const first = verifiedCount === compared.retainedCount;
+				const { response, body } = await requestApi(
+					{
+						operation: 'add-missing',
+						playlistId,
+						previewFingerprint: fingerprint,
+						...target,
+						...(first && confirmLegacyRecovery ? { confirmLegacyRecovery: true } : {})
+					},
+					controller.signal
+				);
+				if (!current()) return;
+				if (!response.ok) {
+					message = '';
+					if (
+						first &&
+						body?.error === 'playlist_recovery_legacy_review' &&
+						inputSignature === compared.inputSignature &&
+						stamp === playlistSyncRecordStamp(localSyncRecord)
+					) {
+						preview = compared;
+						previewSyncStamp = stamp;
+						legacyRecoveryOffered = true;
+						failure =
+							'An older sync stopped before it could record the last batch. Check the linked playlist, then review and continue below.';
+					} else {
+						failure =
+							response.status >= 500
+								? 'Spotify did not confirm the last recovery batch. Compare with Spotify again before sending another update.'
+								: failureMessage(body);
+					}
+					return;
+				}
+				const expected = Math.min(verifiedCount + 100, target.tracks.length);
+				if (
+					body?.mode !== 'missing-added' ||
+					body.playlistId !== playlistId ||
+					body.added !== expected - verifiedCount ||
+					body.totalTrackCount !== expected ||
+					(expected < target.tracks.length &&
+						(typeof body.nextPreviewFingerprint !== 'string' ||
+							!/^[a-f0-9]{64}$/.test(body.nextPreviewFingerprint)))
+				) {
+					message = '';
+					failure =
+						'Spotify did not confirm the last recovery batch. Compare with Spotify again before sending another update.';
+					return;
+				}
+				verifiedCount = expected;
+				fingerprint =
+					typeof body.nextPreviewFingerprint === 'string' ? body.nextPreviewFingerprint : '';
+				message = `Verified ${count(verifiedCount)} of ${count(target.tracks.length)} tracks on Spotify…`;
+			} while (verifiedCount < target.tracks.length);
+			message = `Verified ${count(target.tracks.length)} tracks on Spotify. The original tracks and playlist details were preserved.`;
 		} catch {
 			if (!current()) return;
 			message = '';
 			failure =
-				'Spotify did not confirm the recovery. Check the playlist before sending any further updates.';
+				'Spotify did not confirm the last recovery batch. Compare with Spotify again before sending another update.';
 		} finally {
 			if (current()) {
 				playlistController = undefined;
@@ -1034,18 +1085,7 @@
 							</li>
 						{/if}
 					</ul>
-					{#if missingTrackRecovery}
-						{#if preview.addedCount > 0 && preview.retainedCount > 0 && preview.removedCount === 0}
-							<Button
-								type="button"
-								size="sm"
-								variant="outline"
-								disabled={working || disabled || comparisonDisabled || !me?.id}
-								on:click={() => runExclusivePlaylistAction(primaryActionGate, addMissingTracks)}
-								>Add missing tracks only</Button
-							>
-						{/if}
-					{:else if canRecoverAcknowledgedPlaylistSync(localSyncRecord)}
+					{#if !missingTrackRecovery && canRecoverAcknowledgedPlaylistSync(localSyncRecord)}
 						<p class="font-small-beast">
 							Resume checks the exact acknowledged tracks, their order and playlist settings. If
 							they match and Spotify's current version stays stable during the check, it accepts
@@ -1056,12 +1096,29 @@
 							If new episodes, review choices or playlist settings changed since the unfinished
 							sync, start a fresh synchronization with your current selection instead.
 						</p>
-					{:else}
+					{:else if !missingTrackRecovery}
 						<p class="font-small-beast update-warning">
 							Updating replaces the linked Spotify playlist contents. Manual changes made directly
 							in Spotify will be removed.
 						</p>
 					{/if}
+				{/if}
+				{#if missingTrackRecovery && preview.retainedCount > 0 && preview.removedCount === 0}
+					<Button
+						type="button"
+						size="sm"
+						variant="outline"
+						disabled={working || disabled || comparisonDisabled || !me?.id}
+						on:click={() =>
+							runExclusivePlaylistAction(primaryActionGate, () =>
+								addMissingTracks(legacyRecoveryOffered)
+							)}
+						>{legacyRecoveryOffered
+							? 'Review and continue recovery'
+							: preview.addedCount
+								? 'Add missing tracks only'
+								: 'Verify recovery'}</Button
+					>
 				{/if}
 				<Button
 					type="button"

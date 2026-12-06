@@ -225,19 +225,36 @@ describe('add only missing Spotify tracks', () => {
 			...target
 		};
 	};
+	const finishRecovery = async (
+		f: Awaited<ReturnType<typeof fixture>>,
+		body: Awaited<ReturnType<typeof plan>>,
+		initialCount: number,
+		request = f.request
+	) => {
+		let position = initialCount;
+		while (position < body.tracks.length) {
+			const response = await post(f, body, request);
+			expect(response.status).toBe(200);
+			const result = await response.json();
+			const added = Math.min(100, body.tracks.length - position);
+			position += added;
+			expect(result).toMatchObject({
+				mode: 'missing-added',
+				playlistId,
+				added,
+				totalTrackCount: position
+			});
+			if (position < body.tracks.length)
+				expect(result.nextPreviewFingerprint).toMatch(/^[a-f0-9]{64}$/);
+			body = { ...body, previewFingerprint: result.nextPreviewFingerprint };
+		}
+	};
 	it('recovers 2,845 tracks on the original playlist without replacing the 200 entries or writing metadata', async () => {
 		const existing = Array.from({ length: 200 }, (_, i) => 200 - i);
 		const f = await fixture(existing);
 		await register(f);
 		const selected = Array.from({ length: 2845 }, (_, i) => uri(i + 1));
-		const response = await post(f, await plan(f, selected));
-		expect(response.status).toBe(200);
-		expect(await response.json()).toEqual({
-			mode: 'missing-added',
-			playlistId,
-			added: 2645,
-			totalTrackCount: 2845
-		});
+		await finishRecovery(f, await plan(f, selected), 200);
 		expect(f.writes()).toHaveLength(27);
 		expect(
 			f
@@ -258,9 +275,7 @@ describe('add only missing Spotify tracks', () => {
 			const acknowledged = await response.json();
 			return Response.json({ snapshot_id: `acknowledged-${acknowledged.snapshot_id}` });
 		};
-		const response = await post(f, body, request);
-		expect(response.status).toBe(200);
-		expect(await response.json()).toMatchObject({ added: 2445, totalTrackCount: 2845 });
+		await finishRecovery(f, body, 400, request);
 		expect(f.writes()).toHaveLength(25);
 		expect(f.items).toEqual([...existing.map(uri), ...selected.slice(400)]);
 	});
@@ -290,8 +305,7 @@ describe('add only missing Spotify tracks', () => {
 				});
 			return response;
 		};
-		const response = await post(f, body, request);
-		expect(response.status).toBe(200);
+		await finishRecovery(f, body, 2, request);
 		expect(oldMetadataReads).toBeGreaterThanOrEqual(3);
 		expect(f.items).toEqual(selected);
 	});
@@ -339,18 +353,89 @@ describe('add only missing Spotify tracks', () => {
 		await register(f);
 		const selected = Array.from({ length: 258 }, (_, i) => uri(i + 1));
 		const body = await plan(f, selected);
-		let writes = 0;
+		const first = await post(f, body);
+		expect(first.status).toBe(200);
 		f.setOverride((url, init) =>
-			url.endsWith('/items') && init?.method === 'POST' && ++writes === 2
+			url.endsWith('/items') && init?.method === 'POST'
 				? new Response(null, { status: 503 })
 				: undefined
 		);
-		const response = await post(f, body);
+		const response = await post(f, {
+			...body,
+			previewFingerprint: (await first.json()).nextPreviewFingerprint
+		});
 		expect(response.status).toBe(503);
 		expect(f.items).toEqual(selected.slice(0, 101));
 		const retry = await post(f, await plan(f, selected));
 		expect(await retry.json()).toEqual({ error: 'playlist_recovery_blocked' });
 		expect(f.writes()).toHaveLength(2);
+	});
+	it('requires explicit approval to resume a legacy 200/1,041 playlist, then appends nine verified batches', async () => {
+		const existing = Array.from({ length: 200 }, (_, i) => 200 - i);
+		const f = await fixture(existing);
+		await f.enable();
+		await f.service.configure('dimension-door', false, false, f.signal);
+		const selected = Array.from({ length: 1041 }, (_, i) => uri(i + 1));
+		const body = await plan(f, selected);
+		const registry = [...f.fs.documents.values()].find((doc) => doc.name.endsWith(key))!;
+		await f.store.putAutomation(
+			key,
+			{
+				appCreated: true,
+				automaticShow: 'dimension-door',
+				uncertain: true,
+				manualUntil: Date.now() + 300_000,
+				target: {
+					name: body.name,
+					description: body.description,
+					public: body.public,
+					tracks: body.tracks
+				}
+			},
+			registry.updateTime
+		);
+		expect((await (await post(f, { ...body, confirmLegacyRecovery: true })).json()).error).toBe(
+			'playlist_recovery_blocked'
+		);
+		f.advance(601_000);
+		expect((await (await post(f, body)).json()).error).toBe('playlist_recovery_legacy_review');
+		const changed = await plan(f, [...selected, uri(1042)]);
+		expect((await (await post(f, { ...changed, confirmLegacyRecovery: true })).json()).error).toBe(
+			'playlist_recovery_blocked'
+		);
+		expect(f.writes()).toHaveLength(0);
+		const first = await post(f, { ...body, confirmLegacyRecovery: true });
+		expect(first.status).toBe(200);
+		expect(f.writes()).toHaveLength(1);
+		await finishRecovery(
+			f,
+			{ ...body, previewFingerprint: (await first.json()).nextPreviewFingerprint },
+			300
+		);
+		expect(f.writes()).toHaveLength(9);
+		expect(f.items).toEqual([...existing.map(uri), ...selected.slice(200)]);
+		expect((await f.state()).enabled).toBe(false);
+	});
+	it('resumes only after the exact journaled append is visible following a lost response', async () => {
+		const f = await fixture();
+		await register(f);
+		const selected = Array.from({ length: 242 }, (_, i) => uri(i + 1));
+		let lost = false;
+		const request: typeof fetch = async (input, init) => {
+			const response = await f.request(input, init);
+			if (!lost && String(input).endsWith('/items') && init?.method === 'POST') {
+				lost = true;
+				return new Response(null, { status: 503 });
+			}
+			return response;
+		};
+		const first = await post(f, await plan(f, selected), request);
+		expect(first.status).toBe(503);
+		expect(f.items).toEqual(selected.slice(0, 101));
+		expect(f.writes()).toHaveLength(1);
+		await finishRecovery(f, await plan(f, selected), 101);
+		expect(f.writes()).toHaveLength(3);
+		expect(f.items).toEqual(selected);
 	});
 });
 describe('opt-in automatic linked playlist updates', () => {

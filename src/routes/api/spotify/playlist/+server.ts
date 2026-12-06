@@ -46,6 +46,7 @@ type PlaylistPreviewRequest = PlaylistTargetRequest & {
 };
 
 type PlaylistApplyBatchRequest = PlaylistTargetRequest & {
+	confirmLegacyRecovery?: true;
 	operation: 'apply-batch' | 'add-missing';
 	playlistId: string;
 	previewFingerprint: string;
@@ -320,13 +321,18 @@ export const _parseRequest = async (
 		if (!isSpotifyPlaylistId(playlistId)) throw new SpotifyPlaylistFailure('request-rejected');
 		return { operation: 'preview', playlistId, ...common };
 	}
-	if (!isSpotifyPlaylistFingerprint(value.previewFingerprint)) {
+	if (
+		!isSpotifyPlaylistFingerprint(value.previewFingerprint) ||
+		(value.confirmLegacyRecovery !== undefined &&
+			(value.operation !== 'add-missing' || value.confirmLegacyRecovery !== true))
+	) {
 		throw new SpotifyPlaylistFailure('request-rejected');
 	}
 	return {
 		operation: value.operation,
 		playlistId: playlistId as string,
 		previewFingerprint: value.previewFingerprint,
+		...(value.confirmLegacyRecovery === true ? { confirmLegacyRecovery: true } : {}),
 		...common
 	};
 };
@@ -629,11 +635,19 @@ const readOwnedPlaylistState = async (
 	return { ...metadata, items };
 };
 
+export type MissingTrackRecoveryGuard = {
+	verifyCurrent: (content: string, complete: boolean) => Promise<boolean>;
+	beforeAppend: (expectedContent: string) => Promise<void>;
+	confirmed: () => Promise<void>;
+	cancelledBeforeWrite: () => Promise<void>;
+};
+
 export const _handlePlaylistRequest = async (
 	event: Parameters<RequestHandler>[0],
 	signal: AbortSignal,
 	background?: { token: string; owner: string },
-	beforeMutation?: () => Promise<void>
+	beforeMutation?: () => Promise<void>,
+	recovery?: MissingTrackRecoveryGuard
 ) => {
 	let payload: PlaylistRequest;
 	try {
@@ -712,13 +726,18 @@ export const _handlePlaylistRequest = async (
 			});
 		}
 		if (payload.operation === 'add-missing') {
-			// Recovery must pass the hosted coordinator, including its durable write fence.
-			if (background || !beforeMutation)
+			if (background || !recovery)
 				return json({ error: 'playlist_recovery_unavailable' }, { status: 409 });
 			const playlistId = payload.playlistId;
 			const current = await readOwnedPlaylistState(event, headers, userId, playlistId, signal);
 			if (fingerprintSpotifyPlaylistPreview(current, payload) !== payload.previewFingerprint)
 				throw new SpotifyPlaylistFailure('stale-preview');
+			const contentFingerprint = (items: (string | null)[]) =>
+				fingerprintSpotifyPlaylist({ ...current, items, snapshotId: '' });
+			const metadataMatches = (state: Pick<typeof current, 'name' | 'description' | 'public'>) =>
+				state.name === current.name &&
+				state.description === current.description &&
+				state.public === current.public;
 			const observed = new Set(current.items);
 			const wanted = new Set(payload.tracks);
 			if (
@@ -727,80 +746,85 @@ export const _handlePlaylistRequest = async (
 				current.items.some((uri) => uri === null || !wanted.has(uri))
 			)
 				return json({ error: 'playlist_recovery_selection_mismatch' }, { status: 409 });
-			const missing = payload.tracks.filter((uri) => !observed.has(uri));
-			const unchangedMetadata = (state: Pick<typeof current, 'name' | 'description' | 'public'>) =>
-				state.name === current.name &&
-				state.description === current.description &&
-				state.public === current.public;
-			const expected = [...current.items];
-			const isExpectedPrefix = (items: (string | null)[]) =>
-				items.length <= expected.length && items.every((uri, index) => uri === expected[index]);
-			let expectedSnapshotId = current.snapshotId;
-			let previousSnapshotId: string | undefined;
-			const verifySnapshot = async (verifyContents = false) => {
-				for (let attempt = 0; attempt < 3; attempt += 1) {
-					const before = await readOwnedPlaylistSnapshot(
-						event,
-						headers,
-						userId,
-						playlistId,
-						signal
-					);
-					if (!unchangedMetadata(before)) break;
-					// Before the first write, the user-approved preview must still match.
-					if (previousSnapshotId === undefined && before.snapshotId !== expectedSnapshotId) break;
-					if (
-						!verifyContents &&
-						before.snapshotId === expectedSnapshotId &&
-						before.snapshotId !== previousSnapshotId
-					)
-						return;
 
-					// Every append so far was acknowledged. A different version can be
-					// used only when stable reads bracket the complete expected sequence.
-					const items = await readPlaylistItems(event, headers, playlistId, signal);
-					const after = await readOwnedPlaylistSnapshot(event, headers, userId, playlistId, signal);
-					if (!unchangedMetadata(after)) break;
-					if (before.snapshotId === after.snapshotId) {
-						if (!isExpectedPrefix(items)) break;
-						if (items.length === expected.length) {
-							expectedSnapshotId = after.snapshotId;
-							return;
-						}
-					}
-					if (attempt === 2) break;
-					await abortableDelay(1500, signal);
-				}
-				throw new SpotifyPlaylistFailure('stale-sync');
+			const verifyCurrentSnapshot = async () => {
+				const latest = await readOwnedPlaylistSnapshot(event, headers, userId, playlistId, signal);
+				if (!metadataMatches(latest) || latest.snapshotId !== current.snapshotId)
+					throw new SpotifyPlaylistFailure('stale-preview');
 			};
-			for (let index = 0; index < missing.length; index += 100) {
-				await verifySnapshot();
-				await beforeMutation();
-				const batch = missing.slice(index, index + 100);
-				mutationStarted = true;
-				previousSnapshotId = expectedSnapshotId;
-				expectedSnapshotId = validatedMutationSnapshot(
+			const missing = payload.tracks.filter((uri) => !observed.has(uri));
+			await verifyCurrentSnapshot();
+			if (!(await recovery.verifyCurrent(contentFingerprint(current.items), !missing.length)))
+				return json({ error: 'playlist_recovery_blocked' }, { status: 409 });
+
+			const batch = missing.slice(0, 100);
+			if (!batch.length)
+				return json({
+					mode: 'missing-added',
+					playlistId,
+					added: 0,
+					totalTrackCount: current.items.length
+				});
+			const expected = [...current.items, ...batch];
+			await recovery.beforeAppend(contentFingerprint(expected));
+			try {
+				await verifyCurrentSnapshot();
+			} catch (cause) {
+				await recovery.cancelledBeforeWrite();
+				throw cause;
+			}
+			mutationStarted = true;
+			try {
+				validatedMutationSnapshot(
 					await requestSpotify(
 						event.fetch,
 						`https://api.spotify.com/v1/playlists/${playlistId}/items`,
-						{
-							method: 'POST',
-							headers,
-							body: JSON.stringify({ uris: batch })
-						},
+						{ method: 'POST', headers, body: JSON.stringify({ uris: batch }) },
 						signal,
 						{ json: true, notFound: true }
 					)
 				);
-				expected.push(...batch);
+			} catch (cause) {
+				if (
+					cause instanceof SpotifyPlaylistFailure &&
+					['authentication', 'rate-limit', 'not-found'].includes(cause.category)
+				)
+					await recovery.cancelledBeforeWrite();
+				throw cause;
 			}
-			await verifySnapshot(true);
-			return json({
-				mode: 'missing-added',
-				playlistId,
-				added: missing.length,
-				totalTrackCount: expected.length
-			});
+			for (let attempt = 0; attempt < 3; attempt += 1) {
+				const before = await readOwnedPlaylistSnapshot(event, headers, userId, playlistId, signal);
+				if (!metadataMatches(before)) break;
+				const items = await readPlaylistItems(event, headers, playlistId, signal);
+				const after = await readOwnedPlaylistSnapshot(event, headers, userId, playlistId, signal);
+				if (!metadataMatches(after)) break;
+				if (before.snapshotId === after.snapshotId) {
+					if (
+						items.length > expected.length ||
+						!items.every((uri, index) => uri === expected[index])
+					)
+						break;
+					if (items.length === expected.length) {
+						await recovery.confirmed();
+						return json({
+							mode: 'missing-added',
+							playlistId,
+							added: batch.length,
+							totalTrackCount: items.length,
+							...(missing.length > batch.length
+								? {
+										nextPreviewFingerprint: fingerprintSpotifyPlaylistPreview(
+											{ ...current, items, snapshotId: after.snapshotId },
+											payload
+										)
+									}
+								: {})
+						});
+					}
+				}
+				if (attempt < 2) await abortableDelay(1500, signal);
+			}
+			throw new SpotifyPlaylistFailure('stale-sync');
 		}
 		if (payload.operation === 'create') {
 			await beforeMutation?.();
@@ -1009,8 +1033,8 @@ export const POST: RequestHandler = async (event) => {
 	try {
 		const { coordinateManualPlaylistRequest } =
 			await import('$lib/utils/catalog-playlist-automation.server');
-		return await coordinateManualPlaylistRequest(event, scope.signal, (guard) =>
-			_handlePlaylistRequest(event, scope.signal, undefined, guard)
+		return await coordinateManualPlaylistRequest(event, scope.signal, (guard, recovery) =>
+			_handlePlaylistRequest(event, scope.signal, undefined, guard, recovery)
 		);
 	} catch {
 		return json({ error: 'playlist_coordination_unavailable' }, { status: 503 });

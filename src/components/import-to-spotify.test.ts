@@ -126,7 +126,7 @@ const setup = (record = old, count = tracks.length) => {
 			action: synchronizePlaylist,
 			compare: previewPlaylist,
 			addMissing: addMissingTracks,
-			snapshot() { return { record: localSyncRecord, failure, message, working, resumableSync, preview, buttonLabel, missingTrackRecovery }; }
+			snapshot() { return { record: localSyncRecord, failure, message, working, resumableSync, preview, buttonLabel, missingTrackRecovery, legacyRecoveryOffered }; }
 		};`,
 		context
 	);
@@ -150,7 +150,17 @@ describe('missing-track recovery', () => {
 		expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining('157 missing tracks'));
 		request.mockResolvedValueOnce({
 			response: new Response(null),
-			body: { mode: 'missing-added', playlistId, added: 157, totalTrackCount: 257 }
+			body: {
+				mode: 'missing-added',
+				playlistId,
+				added: 100,
+				totalTrackCount: 200,
+				nextPreviewFingerprint: 'd'.repeat(64)
+			}
+		} as unknown as Awaited<ReturnType<typeof request>>);
+		request.mockResolvedValueOnce({
+			response: new Response(null),
+			body: { mode: 'missing-added', playlistId, added: 57, totalTrackCount: 257 }
 		} as unknown as Awaited<ReturnType<typeof request>>);
 		await context.driver.addMissing();
 		expect(request.mock.calls[1][1]).toMatchObject({
@@ -158,10 +168,32 @@ describe('missing-track recovery', () => {
 			playlistId,
 			previewFingerprint: 'b'.repeat(64)
 		});
+		expect(request.mock.calls[2][1]).toMatchObject({ previewFingerprint: 'd'.repeat(64) });
 		expect(context.driver.snapshot().message).toContain('Verified 257 tracks');
 		expect(context.driver.snapshot().record).toEqual(record);
 		expect(claim).not.toHaveBeenCalled();
 		expect(run).not.toHaveBeenCalled();
+	});
+	it('requires a separate confirmation after the server offers recovery of an older incomplete write', async () => {
+		const { context, request, confirm } = setup({ ...old, reason: 'uncertain' }, 257);
+		await context.driver.compare();
+		request.mockResolvedValueOnce({
+			response: new Response(null, { status: 409 }),
+			body: { error: 'playlist_recovery_legacy_review' }
+		} as unknown as Awaited<ReturnType<typeof request>>);
+		await context.driver.addMissing();
+		expect(context.driver.snapshot().legacyRecoveryOffered).toBe(true);
+		confirm.mockReturnValueOnce(false);
+		await context.driver.addMissing(true);
+		expect(request).toHaveBeenCalledTimes(2);
+		expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining('previous app version'));
+		request.mockResolvedValueOnce({
+			response: new Response(null, { status: 503 }),
+			body: {}
+		} as Awaited<ReturnType<typeof request>>);
+		await context.driver.addMissing(true);
+		expect(request.mock.calls[2][1]).toMatchObject({ confirmLegacyRecovery: true });
+		expect(request).toHaveBeenCalledTimes(3);
 	});
 });
 

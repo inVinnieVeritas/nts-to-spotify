@@ -123,15 +123,20 @@ target still fences automatic writes. After exact synchronization, explicitly re
 only if desired, after the displayed cooldown/lease expires; re-enabling verifies the full state.
 An uncertain registry is never cleared by this recovery path.
 
-For a browser that shows **Manual verification required**, a registered hosted playlist may offer
-**Add missing tracks only** after a fresh comparison. The server requires no unresolved write or
-unfinished automatic operation, and every current entry must be a distinct selected track. It
-appends the missing tracks at the end, preserving the playlist link, existing order and metadata.
-Each batch needs the last acknowledged Spotify snapshot or a stable read of the complete expected
-sequence and unchanged playlist details. Recovery reports success only after it verifies the final
-sequence. A known conflict or rate limit may allow another
-comparison of the partial result; an unacknowledged write keeps the server block. This action does
-not clear the older browser record or turn automatic updates back on.
+For a browser that shows **Manual verification required**, an app-created hosted playlist may offer
+**Add missing tracks only** after a fresh comparison. The app preserves the playlist link, existing track
+order and metadata. One request appends at most 100 unique missing tracks. It saves a fingerprint of
+the full expected ordered result and raw metadata before dispatch, verifies it against a stable read,
+and only then proceeds to another batch. A lost response stops the run. With a fresh comparison the
+server can recognize that exact saved result (including the final batch) and continue from there.
+An unchanged, incomplete or otherwise different result does not authorize resending an uncertain batch.
+
+Older write records have no per-batch proof. After a ten-minute quiet period, and only if the linked
+catalogue's automatic updates are off with no unfinished job and the saved target still matches, the app
+can offer **Review and continue recovery**. After checking the current playlist, the owner can explicitly
+accept it as the starting point. The server verifies ownership, the preview and stable playlist state.
+This does not prove which earlier write Spotify applied, and is never used to override a newer recorded
+batch. Automatic updates remain off and the older browser record is not discarded.
 
 For this code-only redeployment, use a clean Cloud Shell checkout of this branch at the fix commit
 reported in the PR. Keep all existing environment, IAM/IAP, secrets and scheduler settings; do not

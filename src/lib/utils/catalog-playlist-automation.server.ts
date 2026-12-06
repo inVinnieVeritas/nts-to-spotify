@@ -26,7 +26,11 @@ import {
 	type CatalogPlaylistSyncRecord,
 	type PlaylistSyncTarget
 } from './playlist-sync.client';
-import { _handlePlaylistRequest, _parseRequest } from '../../routes/api/spotify/playlist/+server';
+import {
+	_handlePlaylistRequest,
+	_parseRequest,
+	type MissingTrackRecoveryGuard
+} from '../../routes/api/spotify/playlist/+server';
 import { isSpotifyPlaylistId, isSafeRetryAfterSeconds } from './catalog-scan';
 import { isValidNTSSlug } from './nts';
 
@@ -37,6 +41,7 @@ type Registry = {
 	uncertain: boolean;
 	target?: PlaylistSyncTarget;
 	automaticShow?: string;
+	missingAppendExpected?: string;
 };
 const hash = (v: unknown): v is string => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
 const timestamp = (v: unknown): v is number =>
@@ -49,6 +54,7 @@ const isRegistry = (v: unknown): v is Registry => {
 		(r.baseline === undefined || hash(r.baseline)) &&
 		timestamp(r.manualUntil) &&
 		typeof r.uncertain === 'boolean' &&
+		(r.missingAppendExpected === undefined || (r.uncertain && hash(r.missingAppendExpected))) &&
 		(r.automaticShow === undefined || isValidNTSSlug(r.automaticShow)) &&
 		(r.target === undefined || isTarget(r.target))
 	);
@@ -526,7 +532,7 @@ export class AutomaticPlaylistService {
 export async function coordinateManualPlaylistRequest(
 	event: RequestEvent,
 	signal: AbortSignal,
-	perform: (guard?: () => Promise<void>) => Promise<Response>
+	perform: (guard?: () => Promise<void>, recovery?: MissingTrackRecoveryGuard) => Promise<Response>
 ) {
 	if (!hostedConfiguration() || !schedulesEnabled()) return perform();
 	if (!hasHostedSession(event)) return json({ error: 'not_authorized' }, { status: 401 });
@@ -555,11 +561,9 @@ export async function coordinateManualPlaylistRequest(
 			const automatic = old.value.automaticShow
 				? await store.getAutomation(id(old.value.automaticShow), isAutomaticPlaylistRecord)
 				: null;
-			if (
-				old.value.uncertain ||
-				(automatic?.value.sync && automatic.value.sync.phase !== 'completed')
-			)
+			if (automatic?.value.sync && automatic.value.sync.phase !== 'completed')
 				return json({ error: 'playlist_recovery_blocked' }, { status: 409 });
+
 			const key = registryId(body.playlistId);
 			const target = {
 				name: body.name,
@@ -567,16 +571,62 @@ export async function coordinateManualPlaylistRequest(
 				public: body.public,
 				tracks: body.tracks
 			};
-			let version: string | undefined;
-			let fenced: Registry | undefined;
-			const response = (result = await perform(async () => {
+			let version = old.version;
+			let record = old.value;
+			const sameTarget =
+				record.target &&
+				record.target.name === target.name &&
+				record.target.description === target.description &&
+				record.target.public === target.public &&
+				JSON.stringify(record.target.tracks) === JSON.stringify(target.tracks);
+			const legacy = record.uncertain && !record.missingAppendExpected;
+			if (legacy) {
+				// Old builds saved no batch proof. Only an explicit owner rebaseline after a
+				// quiet period can proceed. It can never bypass a new journal or active worker.
+				const updated = Date.parse(old.version);
+				if (
+					!automatic ||
+					automatic.value.enabled ||
+					automatic.value.playlistId !== body.playlistId ||
+					!sameTarget ||
+					!Number.isFinite(updated) ||
+					Date.now() < Math.max(updated + 10 * 60_000, record.manualUntil)
+				)
+					return json({ error: 'playlist_recovery_blocked' }, { status: 409 });
+				if (!body.confirmLegacyRecovery)
+					return json({ error: 'playlist_recovery_legacy_review' }, { status: 409 });
+			}
+			if (record.missingAppendExpected && !sameTarget)
+				return json({ error: 'playlist_recovery_blocked' }, { status: 409 });
+
+			const persist = async (next: Registry) => {
 				await store.renew(claim.lease!.id);
-				if (!version) {
-					// Keep automation off this playlist even if recovery ends with different
-					// metadata or ordering. All additions use the same exclusive lease.
-					fenced = { ...old.value, target, uncertain: true, manualUntil: Date.now() + 5 * 60_000 };
-					version = await store.putAutomation(key, fenced, old.version);
-				}
+				version = await store.putAutomation(key, next, version);
+				record = next;
+			};
+			const verified = async () => {
+				await persist({ ...record, uncertain: false, missingAppendExpected: undefined });
+			};
+			let beforeAppend = record;
+			const response = (result = await perform(undefined, {
+				verifyCurrent: async (observed, complete) => {
+					if (!record.uncertain || (legacy && !complete)) return true;
+					if (!legacy && observed !== record.missingAppendExpected) return false;
+					await verified();
+					return true;
+				},
+				beforeAppend: async (missingAppendExpected) => {
+					beforeAppend = record;
+					await persist({
+						...record,
+						target,
+						uncertain: true,
+						missingAppendExpected,
+						manualUntil: Date.now() + 5 * 60_000
+					});
+				},
+				confirmed: verified,
+				cancelledBeforeWrite: () => persist(beforeAppend)
 			}));
 			if (response.status === 429) {
 				const reply = await response
@@ -586,9 +636,6 @@ export async function coordinateManualPlaylistRequest(
 				if (isSafeRetryAfterSeconds(reply?.retryAfterSeconds))
 					await store.cooldown(reply.retryAfterSeconds, 'rate-limited');
 			}
-			// No automatic retry on a timeout, abort, upstream 5xx, or missing acknowledgement.
-			if (version && fenced && !signal.aborted && response.status < 500)
-				await store.putAutomation(key, { ...fenced, uncertain: false }, version);
 			return response;
 		}
 		if (old && ['apply-batch', 'append'].includes(body.operation)) {
